@@ -482,9 +482,9 @@ cmd_rm() {
   local window="$repo/$branch" win
   if win="$(mux_find "$window")"; then
     if ! $force; then
-      die "tmux window '${window}' is still open.\n  Close it first, or use ${CYAN}--force${RESET} to remove everything."
+      die "window '${window}' is still open.\n  Close it first, or use ${CYAN}--force${RESET} to remove everything."
     fi
-    echo -e "  Killing tmux window ${BOLD}${window}${RESET}..."
+    echo -e "  Killing window ${BOLD}${window}${RESET}..."
     mux_kill "$win" 2>/dev/null || true
   fi
 

@@ -473,6 +473,8 @@ cmd_test() {
     blocks="$(rex block ls -s "$rsess" --json | jq --arg w "$wid" '[.blocks[] | select(.window_id == $w)] | length')"
     _t_eq "RX1: two blocks in the window" "2" "$blocks"
 
+    _t_check "RX3: open-window refusal does not mention tmux" test -z "$(_g "$rr" rm rx-branch | grep -i tmux)"
+
     _section "RX2 — rex backend: rm closes the window"
 
     _t_eq "RX2: rm --force exits 0" "0" "$(_grc "$rr" rm rx-branch --force)"
