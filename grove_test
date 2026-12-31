@@ -72,17 +72,22 @@ cmd_test() {
   _g() {
     local d="$1"; shift
     ( cd "$d" && env -u TMUX GROVE_HOME="$ghome" GROVE_SESSION="$gsess" \
-        GROVE_TEST_NO_ATTACH=1 CODING_AGENT=cat GROVE_EDITOR=true \
+        GROVE_MUX="$mux" GROVE_CONFIG="$cfg" GROVE_TEST_NO_ATTACH=1 \
+        CODING_AGENT=cat GROVE_EDITOR=true \
         "$BASH" "$self" "$@" 2>&1 )
   }
   _grc() {
     local d="$1"; shift
     local rc=0
     ( cd "$d" && env -u TMUX GROVE_HOME="$ghome" GROVE_SESSION="$gsess" \
-        GROVE_TEST_NO_ATTACH=1 CODING_AGENT=cat GROVE_EDITOR=true \
+        GROVE_MUX="$mux" GROVE_CONFIG="$cfg" GROVE_TEST_NO_ATTACH=1 \
+        CODING_AGENT=cat GROVE_EDITOR=true \
         "$BASH" "$self" "$@" &>/dev/null ) || rc=$?
     echo $rc
   }
+
+  # Backend and config for the child grove. Config is never the user's own.
+  local mux=tmux cfg="$tmp/no-config"
 
   local has_tmux=false
   command -v tmux &>/dev/null && has_tmux=true
@@ -279,8 +284,8 @@ cmd_test() {
   _t_grep "TX1: window named gamma/tx-branch" "^gamma/tx-branch\$" echo "$win_names"
 
   local tx_id pane_count
-  tx_id="$( cd "$r2" && _find_window gamma/tx-branch )"
-  _t_check "TX1: _find_window returns a window id" \
+  tx_id="$( cd "$r2" && mux_find gamma/tx-branch )"
+  _t_check "TX1: mux_find returns a window id" \
     bash -c "[[ '$tx_id' == @* ]]"
 
   # pane_title is deliberately not asserted: it is whatever the pane's shell
@@ -396,6 +401,93 @@ cmd_test() {
   _t_grep "AG2: warns when no editor is found" "No editor found" echo "$ide_out"
   _t_eq "AG2: returns empty instead of dying" "" \
     "$( GROVE_EDITOR="" PATH=/usr/bin:/bin _resolve_ide 2>/dev/null )"
+
+  # ── Section: CF — config file ───────────────────────────────────────────
+
+  _section "CF1 — config panes lay out the window"
+
+  if $has_tmux; then
+    local cr; cr="$(_mkrepo kappa)"
+    printf '%s\n' \
+      "GROVE_PANES=(" \
+      "  'right|pwd > $tmp/pane-cwd.txt'" \
+      "  'below|true'" \
+      "  'right|true'" \
+      ")" > "$tmp/cfg-panes"
+    cfg="$tmp/cfg-panes"
+
+    _t_eq "CF1: launch with config exits 0" "0" "$(_grc "$cr" cfg-branch)"
+    sleep 0.5
+    _t_eq "CF1: pane command ran in the worktree" "$ghome/worktrees/kappa/cfg-branch" \
+      "$(cat "$tmp/pane-cwd.txt" 2>/dev/null)"
+
+    local cfg_win
+    cfg_win="$( cd "$cr" && mux_find kappa/cfg-branch )"
+    _t_eq "CF1: config declares three panes" "3" \
+      "$(tmux list-panes -t "$cfg_win" 2>/dev/null | wc -l | tr -d ' ')"
+
+    _t_eq "CF1: rm --force exits 0" "0" "$(_grc "$cr" rm cfg-branch --force)"
+    cfg="$tmp/no-config"
+  else
+    _t_skip "CF1 (tmux not in PATH)"
+  fi
+
+  _section "CF2 — bad config values are refused before any window exists"
+
+  printf '%s\n' "GROVE_MUX=kubernetes" > "$tmp/cfg-bad-mux"
+  cfg="$tmp/cfg-bad-mux"
+  local cf_repo; cf_repo="$(_mkrepo lambda)"
+  _t_grep "CF2: unknown GROVE_MUX is named" "Unknown GROVE_MUX 'kubernetes'" \
+    _g "$cf_repo" list
+
+  printf '%s\n' "GROVE_PANES=('diagonal|true')" > "$tmp/cfg-bad-split"
+  cfg="$tmp/cfg-bad-split"
+  _t_grep "CF2: unknown split is named" "Bad pane in GROVE_PANES" \
+    _g "$cf_repo" list
+  _t_check "CF2: bad split exits non-zero" test "$(_grc "$cf_repo" bad-split)" -ne 0
+  _t_check "CF2: no worktree created for bad split" \
+    test ! -e "$ghome/worktrees/lambda/bad-split"
+  cfg="$tmp/no-config"
+
+  _section "CF3 — built-in layout: agent right of editor"
+
+  _t_eq "CF3: default panes follow CODING_AGENT and GROVE_EDITOR" \
+    "right|cat"$'\n'"right|true ." \
+    "$( CODING_AGENT=cat GROVE_EDITOR=true; _default_panes; printf '%s\n' "${GROVE_PANES[@]}" )"
+
+  _section "RX1 — rex backend: window labelled <repo>/<branch> with two blocks"
+
+  if [[ -n "${GROVE_TEST_REX:-}" ]] && command -v rex &>/dev/null && command -v jq &>/dev/null; then
+    mux=rex
+    local rsess rr wid blocks
+    rsess="$(rex new "grove-test-$$" --json | jq -r .session_id)"
+    export GROVE_REX_SESSION="$rsess"
+    rr="$(_mkrepo rho)"
+
+    _t_eq "RX1: launch exits 0" "0" "$(_grc "$rr" rx-branch)"
+    sleep 1
+
+    wid="$(rex window ls -s "$rsess" --json | jq -r '.windows[] | select(.label == "rho/rx-branch") | .window_id')"
+    _t_check "RX1: window labelled rho/rx-branch exists" test -n "$wid"
+
+    blocks="$(rex block ls -s "$rsess" --json | jq --arg w "$wid" '[.blocks[] | select(.window_id == $w)] | length')"
+    _t_eq "RX1: two blocks in the window" "2" "$blocks"
+
+    _t_check "RX3: open-window refusal does not mention tmux" test -z "$(_g "$rr" rm rx-branch | grep -i tmux)"
+
+    _section "RX2 — rex backend: rm closes the window"
+
+    _t_eq "RX2: rm --force exits 0" "0" "$(_grc "$rr" rm rx-branch --force)"
+    _t_check "RX2: window gone" bash -c \
+      "! rex window ls -s '$rsess' --json | jq -r '.windows[].label' | grep -qx 'rho/rx-branch'"
+
+    rex kill "$rsess" &>/dev/null || true
+    unset GROVE_REX_SESSION
+    mux=tmux
+  else
+    _t_skip "RX1 (needs GROVE_TEST_REX=1, rex and jq)"
+    _t_skip "RX2 (needs GROVE_TEST_REX=1, rex and jq)"
+  fi
 
   # ── Section: MT — meta ───────────────────────────────────────────────────
 

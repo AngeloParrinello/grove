@@ -59,6 +59,27 @@ never removes your primary clone.
 | `GROVE_SESSION` | tmux session name | `grove` |
 | `GROVE_EDITOR` | Editor command | `idea` |
 | `CODING_AGENT` | Agent command | first found of `opencode`, `claude`, `codex`, `amp`, `aider`, `goose`, `gemini` |
+| `GROVE_MUX` | Backend: `tmux` or `rex` | `tmux` |
+| `GROVE_REX_SESSION` | Rex session for new windows (rex backend) | Rex default |
+| `GROVE_CONFIG` | Config file path | `$XDG_CONFIG_HOME/grove/config` |
+
+## Config
+
+Optional bash file, sourced on every run. Set `GROVE_PANES` to lay out the
+window. Each entry is `<split>|<command>`; `split` is `right` or `below`, and
+each pane splits the previous one. The first entry's split is ignored.
+
+```bash
+# ~/.config/grove/config
+GROVE_MUX=rex
+GROVE_PANES=(
+  "right|claude"
+  "right|goland ."
+  "below|hunk diff"
+)
+```
+
+Without `GROVE_PANES`: agent left, editor right, as before.
 
 ## License
 

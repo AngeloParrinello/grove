@@ -4,13 +4,25 @@ set -euo pipefail
 # ─── Constants ────────────────────────────────────────────────────────────────
 
 readonly SCRIPT_NAME="grove"
-readonly VERSION="1.1.0"
+readonly VERSION="1.2.0"
 
 GROVE_HOME="${GROVE_HOME:-$HOME/.grove}"
 WT_ROOT="$GROVE_HOME/worktrees"
 
+# Multiplexer backend: tmux | rex. Env value survives unless the config overrides it.
+GROVE_MUX="${GROVE_MUX:-tmux}"
+
 # tmux session that hosts every window, one window per repo+worktree.
 DEFAULT_SESSION="${GROVE_SESSION:-grove}"
+
+# Rex session for new windows. Empty: Rex's default session.
+GROVE_REX_SESSION="${GROVE_REX_SESSION:-}"
+
+# User config, sourced before dispatch. Lives outside every repo.
+GROVE_CONFIG="${GROVE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/grove/config}"
+
+# Pane specs "<split>|<command>", one per pane. Empty: built-in two-pane layout.
+GROVE_PANES=()
 
 # Known coding agents in discovery order (single source of truth)
 readonly _KNOWN_AGENTS=(claude codex opencode amp aider goose gemini)
@@ -36,7 +48,37 @@ warn() { echo -e "${YELLOW}warn:${RESET} $*" >&2; }
 info() { echo -e "${GREEN}✓${RESET} $*"; }
 dim()  { echo -e "${DIM}$*${RESET}"; }
 
-check_tmux() { command -v tmux &>/dev/null || die "tmux is not installed."; }
+# Fail early when the selected backend's binaries are missing.
+check_mux() {
+  case "$GROVE_MUX" in
+  tmux) command -v tmux &>/dev/null || die "tmux is not installed." ;;
+  rex)
+    command -v rex &>/dev/null || die "rex is not installed."
+    command -v jq &>/dev/null || die "jq is not installed. The rex backend needs it."
+    ;;
+  esac
+}
+
+# Source the user config if present, then check the values it may set.
+# Bad values die here, before any window is created.
+load_config() {
+  [[ -f "$GROVE_CONFIG" ]] && source "$GROVE_CONFIG"
+
+  case "$GROVE_MUX" in
+  tmux | rex) ;;
+  *) die "Unknown GROVE_MUX '$GROVE_MUX'. Use tmux or rex." ;;
+  esac
+
+  local i
+  for (( i = 0; i < ${#GROVE_PANES[@]}; i++ )); do
+    case "${GROVE_PANES[i]%%|*}" in
+    right | below) ;;
+    *) die "Bad pane in GROVE_PANES: '${GROVE_PANES[i]}'.\n  Use right|<command> or below|<command>." ;;
+    esac
+  done
+
+  return 0
+}
 
 # Every subcommand needs both, and in this order: a missing git would otherwise
 # be reported as "not inside a git repository".
@@ -184,78 +226,83 @@ resolve_worktree() {
   info "Created ${BOLD}${branch}${RESET} → ${CYAN}${WT_PATH}${RESET}"
 }
 
-# ─── tmux ─────────────────────────────────────────────────────────────────────
+# ─── Multiplexer ──────────────────────────────────────────────────────────────
 
-# Print the id of the window named $1, searching every session. Returns 1 if
-# there is none.
-#
-# Windows are targeted by id (@N), never by "session:name" — tmux refuses
-# ambiguous name targets, and ids sidestep any parsing of '.' or ':' in names.
-_find_window() {
+# Each mux_<op> forwards to _tmux_<op> or _rex_<op> by $GROVE_MUX, which
+# load_config validated. Window and pane ids are opaque: callers pass them
+# back to the backend and never parse them.
+mux_find()       { case "$GROVE_MUX" in tmux) _tmux_find "$@" ;; rex) _rex_find "$@" ;; esac; }
+mux_state()      { case "$GROVE_MUX" in tmux) _tmux_state "$@" ;; rex) _rex_state "$@" ;; esac; }
+mux_new_window() { case "$GROVE_MUX" in tmux) _tmux_new_window "$@" ;; rex) _rex_new_window "$@" ;; esac; }
+mux_split()      { case "$GROVE_MUX" in tmux) _tmux_split "$@" ;; rex) _rex_split "$@" ;; esac; }
+mux_send()       { case "$GROVE_MUX" in tmux) _tmux_send "$@" ;; rex) _rex_send "$@" ;; esac; }
+mux_title()      { case "$GROVE_MUX" in tmux) _tmux_title "$@" ;; esac; }
+mux_select()     { case "$GROVE_MUX" in tmux) _tmux_select "$@" ;; rex) _rex_select "$@" ;; esac; }
+mux_focus()      { case "$GROVE_MUX" in tmux) _tmux_focus "$@" ;; rex) _rex_focus "$@" ;; esac; }
+mux_attach()     { case "$GROVE_MUX" in tmux) _tmux_attach "$@" ;; esac; }
+mux_kill()       { case "$GROVE_MUX" in tmux) _tmux_kill "$@" ;; rex) _rex_kill "$@" ;; esac; }
+
+# ─── Multiplexer: tmux ────────────────────────────────────────────────────────
+
+# Windows are targeted by id (@N), never by "session:name": tmux refuses
+# ambiguous name targets, and ids sidestep parsing of '.' or ':' in names.
+# Searches every session, so a window is found wherever it lives.
+_tmux_find() {
   tmux list-windows -a -F '#{window_id}'$'\t''#{window_name}' 2>/dev/null |
     awk -F'\t' -v w="$1" '$2==w&&!f{print $1;f=1} END{exit !f}'
 }
 
 # Print "active", "open", or "-" for the window named $1.
-_win_state() {
+_tmux_state() {
   tmux list-windows -a -F '#{window_name}'$'\t''#{window_active}' 2>/dev/null |
     awk -F'\t' -v w="$1" '$1==w&&!f{print ($2==1?"active":"open"); f=1}
                           END{if(!f)print "-"}' || true
 }
 
-# Lay out the two panes of window $1 (a window id), both cd'd into $WT_PATH.
-_setup_panes() {
-  local win="$1"
-  local ide ai
-  ide="$(_resolve_ide)"
-  ai="$(_resolve_ai)"
+# Create window $1 started in $2. Print "<window id>\t<pane id>".
+_tmux_new_window() {
+  local name="$1" dir="$2" target=""
 
-  local quoted_dir
-  printf -v quoted_dir '%q' "$WT_PATH"
-
-  local p1 p2
-  p1="$(tmux list-panes -t "$win" -F '#{pane_id}' | head -1)"
-  tmux send-keys   -t "$p1" "cd $quoted_dir${ai:+ && $ai}" Enter
-  tmux select-pane -t "$p1" -T "${ai%% *}"
-
-  p2="$(tmux split-window -t "$win" -h -c "$WT_PATH" -P -F '#{pane_id}')"
-  tmux send-keys   -t "$p2" "cd $quoted_dir${ide:+ && $ide .}" Enter
-  tmux select-pane -t "$p2" -T "${ide%% *}"
-
-  tmux select-pane -t "$p1"
-}
-
-# Create or focus the window for $WT_PATH / $WT_WINDOW, then attach.
-launch_window() {
-  local win target=""
-
-  if win="$(_find_window "$WT_WINDOW")"; then
-    info "Switching to ${BOLD}${WT_WINDOW}${RESET}"
-  else
-    # Inside tmux, add the window to the session we are already in, so no
-    # switch-client is needed and the user's other windows stay put.
-    if [[ -n "${TMUX:-}" ]]; then
-      target="$(tmux display-message -p '#{session_id}')"
-    elif tmux has-session -t "$DEFAULT_SESSION" 2>/dev/null; then
-      target="$DEFAULT_SESSION:"
-    fi
-
-    if [[ -n "$target" ]]; then
-      win="$(tmux new-window -t "$target" -n "$WT_WINDOW" -c "$WT_PATH" -P -F '#{window_id}')"
-    else
-      # -x/-y size the detached session so the split below is not 40 columns
-      # per pane until a client attaches.
-      win="$(tmux new-session -d -s "$DEFAULT_SESSION" -n "$WT_WINDOW" \
-               -c "$WT_PATH" -x 220 -y 50 -P -F '#{window_id}')"
-    fi
-    _setup_panes "$win"
-    info "Opened ${BOLD}${WT_WINDOW}${RESET}"
+  # Inside tmux, add the window to the session we are already in, so no
+  # switch-client is needed and the user's other windows stay put.
+  if [[ -n "${TMUX:-}" ]]; then
+    target="$(tmux display-message -p '#{session_id}')"
+  elif tmux has-session -t "$DEFAULT_SESSION" 2>/dev/null; then
+    target="$DEFAULT_SESSION:"
   fi
 
-  tmux select-window -t "$win"
+  if [[ -n "$target" ]]; then
+    tmux new-window -t "$target" -n "$name" -c "$dir" -P -F '#{window_id}'$'\t''#{pane_id}'
+  else
+    # -x/-y size the detached session so the split below is not 40 columns
+    # per pane until a client attaches.
+    tmux new-session -d -s "$DEFAULT_SESSION" -n "$name" \
+      -c "$dir" -x 220 -y 50 -P -F '#{window_id}'$'\t''#{pane_id}'
+  fi
+}
 
-  [[ -n "${GROVE_TEST_NO_ATTACH:-}" ]] && return 0
-  local sid; sid="$(tmux display-message -p -t "$win" '#{session_id}')"
+# Split pane $1 toward $2 (right|below), started in $3. Print the new pane id.
+_tmux_split() {
+  local flag
+  case "$2" in
+  right) flag=-h ;;
+  below) flag=-v ;;
+  esac
+
+  tmux split-window -t "$1" "$flag" -c "$3" -P -F '#{pane_id}'
+}
+
+# Type $2 into pane $1 and press Enter. The pane's shell outlives the command.
+_tmux_send()   { tmux send-keys -t "$1" "$2" Enter; }
+_tmux_title()  { tmux select-pane -t "$1" -T "$2"; }
+_tmux_select() { tmux select-pane -t "$1"; }
+_tmux_focus()  { tmux select-window -t "$1"; }
+_tmux_kill()   { tmux kill-window -t "$1"; }
+
+# Attach to window $1's session outside tmux, switch client inside another one.
+_tmux_attach() {
+  local sid; sid="$(tmux display-message -p -t "$1" '#{session_id}')"
+
   if [[ -z "${TMUX:-}" ]]; then
     tmux attach -t "$sid"
   elif [[ "$(tmux display-message -p '#{session_id}')" != "$sid" ]]; then
@@ -263,11 +310,122 @@ launch_window() {
   fi
 }
 
+# ─── Multiplexer: rex ─────────────────────────────────────────────────────────
+
+# Print "<window id>\t<label>\t<active|open>" for every window of every session.
+# Rex lists windows per session, so walk the sessions.
+_rex_windows() {
+  local s
+  rex session ls -q | while read -r s; do
+    rex window ls -s "$s" --json |
+      jq -r '.active_window_id as $a | .windows[] |
+        [.window_id, .label, (if .window_id == $a then "active" else "open" end)] | @tsv'
+  done
+}
+
+# Print the id of the window labelled $1, searching every session. Returns 1 if none.
+_rex_find() {
+  _rex_windows | awk -F'\t' -v w="$1" '$2==w&&!f{print $1;f=1} END{exit !f}'
+}
+
+# Print "active", "open", or "-" for the window labelled $1.
+_rex_state() {
+  _rex_windows | awk -F'\t' -v w="$1" '$2==w&&!f{print $3;f=1} END{if(!f)print "-"}'
+}
+
+# Create window $1 started in $2. Print "<window id>\t<block id>".
+# ${var:+...} adds -s only when GROVE_REX_SESSION is set.
+_rex_new_window() {
+  rex window new ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} "$1" --cwd "$2" --json |
+    jq -r '[.window_id, .block_ids[0]] | @tsv'
+}
+
+# Split block $1 toward $2 (right|below), started in $3. Print the new block id.
+_rex_split() {
+  rex split ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} -b "$1" --split="$2" --cwd "$3" --json |
+    jq -r '.block_ids[0]'
+}
+
+# Type $2 into block $1 and press Enter.
+_rex_send() {
+  rex send ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} -b "$1" "$2"
+  rex send-key ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} -b "$1" enter
+}
+
+_rex_select() { rex focus ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} "$1"; }
+_rex_focus()  { rex window focus ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} "$1"; }
+_rex_kill()   { rex window close ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} "$1"; }
+
+# ─── Panes ────────────────────────────────────────────────────────────────────
+
+# Built-in layout, used when GROVE_PANES is empty: agent left, editor right.
+# Keeps $CODING_AGENT and $GROVE_EDITOR working with no config file.
+_default_panes() {
+  local ai ide
+  ai="$(_resolve_ai)"
+  ide="$(_resolve_ide)"
+
+  GROVE_PANES=("right|$ai" "right|${ide:+$ide .}")
+}
+
+# Start each GROVE_PANES entry in $WT_PATH. Pane i splits pane i-1, so spec
+# order is reading order. $1 is the window's first pane, focused at the end.
+_setup_panes() {
+  local first="$1" prev="$1" pane spec split cmd i
+
+  if (( ${#GROVE_PANES[@]} == 0 )); then
+    _default_panes
+  fi
+
+  for (( i = 0; i < ${#GROVE_PANES[@]}; i++ )); do
+    spec="${GROVE_PANES[i]}"
+    split="${spec%%|*}"
+    cmd="${spec#*|}"
+
+    pane="$prev"
+    if (( i > 0 )); then
+      pane="$(mux_split "$prev" "$split" "$WT_PATH")"
+    fi
+
+    if [[ -n "$cmd" ]]; then
+      mux_send "$pane" "$cmd"
+    fi
+    mux_title "$pane" "${cmd%% *}"
+
+    prev="$pane"
+  done
+
+  mux_select "$first"
+}
+
+# ─── Window ───────────────────────────────────────────────────────────────────
+
+# Create or focus the window for $WT_PATH / $WT_WINDOW, then show it.
+launch_window() {
+  local win pane created
+
+  if win="$(mux_find "$WT_WINDOW")"; then
+    info "Switching to ${BOLD}${WT_WINDOW}${RESET}"
+  else
+    created="$(mux_new_window "$WT_WINDOW" "$WT_PATH")"
+    win="${created%%$'\t'*}"
+    pane="${created#*$'\t'}"
+
+    _setup_panes "$pane"
+    info "Opened ${BOLD}${WT_WINDOW}${RESET}"
+  fi
+
+  mux_focus "$win"
+
+  [[ -n "${GROVE_TEST_NO_ATTACH:-}" ]] && return 0
+  mux_attach "$win"
+}
+
 # ─── Subcommands ──────────────────────────────────────────────────────────────
 
 cmd_open() {
   local branch="$1" from="${2:-}"
-  check_tmux
+  check_mux
   check_repo
   resolve_worktree "$branch" "$from"
   launch_window
@@ -284,7 +442,7 @@ cmd_list() {
     while IFS=$'\t' read -r p b; do
       [[ -z "$b" ]] && b="(detached $(git -C "$p" rev-parse --short HEAD 2>/dev/null))"
       printf '%s\t%s\t%s\t%s\n' "$b" \
-        "$(_git_is_dirty "$p" && echo dirty || echo clean)" "$(_win_state "$repo/$b")" "$p"
+        "$(_git_is_dirty "$p" && echo dirty || echo clean)" "$(mux_state "$repo/$b")" "$p"
     done < <(_worktrees)
   } | column -t -s $'\t' | sed -e "s|$HOME/|~/|" -e 's/^/  /'
   echo ""
@@ -322,12 +480,12 @@ cmd_rm() {
   fi
 
   local window="$repo/$branch" win
-  if win="$(_find_window "$window")"; then
+  if win="$(mux_find "$window")"; then
     if ! $force; then
-      die "tmux window '${window}' is still open.\n  Close it first, or use ${CYAN}--force${RESET} to remove everything."
+      die "window '${window}' is still open.\n  Close it first, or use ${CYAN}--force${RESET} to remove everything."
     fi
-    echo -e "  Killing tmux window ${BOLD}${window}${RESET}..."
-    tmux kill-window -t "$win" 2>/dev/null || true
+    echo -e "  Killing window ${BOLD}${window}${RESET}..."
+    mux_kill "$win" 2>/dev/null || true
   fi
 
   echo -e "  Removing worktree ${BOLD}${branch}${RESET}..."
@@ -422,6 +580,8 @@ EOF
 # ─── Main dispatch ────────────────────────────────────────────────────────────
 
 main() {
+  load_config
+
   case "${1:-}" in
   "") cmd_list ;;
   -h | --help) usage_main; exit 0 ;;

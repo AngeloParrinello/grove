@@ -4,11 +4,14 @@
 
 `grove` is a single-file bash script (`grove`) that manages git worktrees in a
 central root (`$GROVE_HOME/worktrees/<repo>/<branch>`) and opens each one in a
-tmux window with a 2-pane layout (coding agent left, editor right).
+tmux or Rex window with a configurable pane layout (default: coding agent
+left, editor right).
 
-It never modifies the repositories it operates on: no config file, no
+It never modifies the repositories it operates on: no per-repo config, no
 restructuring, no `.bare` layout. Everything it needs is derived from
-`git rev-parse`.
+`git rev-parse`. The only config is the user file
+`$XDG_CONFIG_HOME/grove/config` (default `~/.config/grove/config`), outside
+every repo, sourced as bash.
 
 The repository also contains:
 - `grove_test` — the test suite, sourced by `grove` to provide `--test`
@@ -41,7 +44,8 @@ script — read and edit it directly. Do not create additional source files;
 - Create additional source files
 - Commit with failing or skipped tests
 - Add per-repo configuration, scaffold hooks, or anything that writes into a
-  user's repository — avoiding that is the point of the design
+  user's repository — avoiding that is the point of the design. The user config
+  file is the one exception: it lives outside every repo
 
 ## Architecture
 
@@ -53,7 +57,8 @@ script — read and edit it directly. Do not create additional source files;
    `_wt_of_branch`, `_default_branch`, `_git_is_dirty`
 3. **Tool resolution** — `_resolve_ide`, `_resolve_ai`
 4. **Worktree resolution** — `resolve_worktree` (sets `WT_PATH`, `WT_WINDOW`)
-5. **Tmux** — `_find_window`, `_setup_panes`, `launch_window`
+5. **Multiplexer** — `mux_*` dispatch to `_tmux_*` or `_rex_*` by `GROVE_MUX`;
+   `_setup_panes` (from `GROVE_PANES`), `launch_window`
 6. **Subcommands** — `cmd_open`, `cmd_list`, `cmd_rm`, `cmd_path`
 7. **Usage and dispatch** — `usage_main`, `main`
 8. **Self-test** — `cmd_test()`, sourced from `grove_test`
