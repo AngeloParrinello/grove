@@ -236,10 +236,10 @@ mux_state()      { case "$GROVE_MUX" in tmux) _tmux_state "$@" ;; rex) _rex_stat
 mux_new_window() { case "$GROVE_MUX" in tmux) _tmux_new_window "$@" ;; rex) _rex_new_window "$@" ;; esac; }
 mux_split()      { case "$GROVE_MUX" in tmux) _tmux_split "$@" ;; rex) _rex_split "$@" ;; esac; }
 mux_send()       { case "$GROVE_MUX" in tmux) _tmux_send "$@" ;; rex) _rex_send "$@" ;; esac; }
-mux_title()      { case "$GROVE_MUX" in tmux) _tmux_title "$@" ;; rex) _rex_title "$@" ;; esac; }
+mux_title()      { case "$GROVE_MUX" in tmux) _tmux_title "$@" ;; esac; }
 mux_select()     { case "$GROVE_MUX" in tmux) _tmux_select "$@" ;; rex) _rex_select "$@" ;; esac; }
 mux_focus()      { case "$GROVE_MUX" in tmux) _tmux_focus "$@" ;; rex) _rex_focus "$@" ;; esac; }
-mux_attach()     { case "$GROVE_MUX" in tmux) _tmux_attach "$@" ;; rex) _rex_attach "$@" ;; esac; }
+mux_attach()     { case "$GROVE_MUX" in tmux) _tmux_attach "$@" ;; esac; }
 mux_kill()       { case "$GROVE_MUX" in tmux) _tmux_kill "$@" ;; rex) _rex_kill "$@" ;; esac; }
 
 # ─── Multiplexer: tmux ────────────────────────────────────────────────────────
@@ -352,15 +352,9 @@ _rex_send() {
   rex send-key ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} -b "$1" enter
 }
 
-# Rex blocks have no title. The call exists so the layout code stays backend-free.
-_rex_title() { return 0; }
-
 _rex_select() { rex focus ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} "$1"; }
 _rex_focus()  { rex window focus ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} "$1"; }
 _rex_kill()   { rex window close ${GROVE_REX_SESSION:+-s "$GROVE_REX_SESSION"} "$1"; }
-
-# Rex is the UI: focusing the window shows it, there is no client to attach.
-_rex_attach() { return 0; }
 
 # ─── Panes ────────────────────────────────────────────────────────────────────
 
